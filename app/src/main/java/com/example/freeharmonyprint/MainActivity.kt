@@ -1,9 +1,15 @@
 package com.example.freeharmonyprint
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +32,8 @@ class MainActivity : Activity() {
     private lateinit var textEdit: EditText
     private lateinit var statusText: TextView
     private lateinit var shareInfoText: TextView
+    private lateinit var netStatusText: TextView
+    private lateinit var vpnTargetEdit: EditText
     private val mainHandler = Handler(Looper.getMainLooper())
     private var busy = false
     private var pendingShare: SharePayload? = null
@@ -102,6 +110,36 @@ class MainActivity : Activity() {
             setOnClickListener { pickDocument("application/pdf", REQUEST_PDF) }
         })
         root.addView(statusText)
+
+        // 双网协同：VPN 只把政务服务器网段引流到移动数据，打印仍走 WiFi
+        root.addView(label("── 双网协同（政务走流量 + 打印走 WiFi）──"))
+        netStatusText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 8)
+            text = "VPN：未启动"
+        }
+        root.addView(netStatusText)
+        root.addView(TextView(this).apply {
+            text = "政务服务器网段（进 VPN 走流量）：10.100.253.0/24\n打印服务器 192.168.1.x 不受影响，仍走 WiFi"
+            textSize = 12f
+            setPadding(0, 4, 0, 8)
+        })
+        vpnTargetEdit = EditText(this).apply { setText("10.100.253.0") }
+        root.addView(vpnTargetEdit)
+        root.addView(Button(this).apply {
+            text = "启动网络分流（弹出 VPN 授权时点确定）"
+            setOnClickListener { startVpn() }
+        })
+        root.addView(Button(this).apply {
+            text = "停止网络分流"
+            setOnClickListener { stopVpn() }
+        })
+        root.addView(Button(this).apply {
+            text = "刷新网络状态"
+            setOnClickListener { refreshNetStatus() }
+        })
+        refreshNetStatus()
+
         root.addView(TextView(this).apply {
             text = "驱动：Brother DCP-7080 / Lenovo M7400 Pro\n分辨率：300 dpi A4\n协议：PJL + PCL + Brother raster，RAW 9100"
             setPadding(0, 32, 0, 0)
@@ -126,6 +164,9 @@ class MainActivity : Activity() {
         ) return
 
         val type = intent.type ?: intent.resolveType(contentResolver) ?: ""
+        val uris = urisFrom(intent)
+        val schemeInfo = uris.firstOrNull()?.scheme ?: "无URI"
+        shareInfoText.text = "收到分享：$action | $type | $schemeInfo | ${uris.size}个"
         val payload: SharePayload? = when {
             type == "text/plain" || type == "text/html" -> {
                 val raw = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
@@ -141,13 +182,18 @@ class MainActivity : Activity() {
                 }
                 text.takeIf { it.isNotBlank() }?.let { SharePayload.Text(it) }
             }
-            type.startsWith("image/") -> urisFrom(intent)
+            type.startsWith("image/") -> uris
                 .takeIf { it.isNotEmpty() }?.let { SharePayload.Images(it) }
-            type == "application/pdf" -> urisFrom(intent)
+            type == "application/pdf" -> uris
                 .takeIf { it.isNotEmpty() }?.let { SharePayload.Pdfs(it) }
+            type.startsWith("application/") && uris.isNotEmpty() -> {
+                // 政务 App 常把 doc/xls 等也标成 application/*，先试着按 PDF 解码
+                shareInfoText.text = "收到分享：$type | $schemeInfo | 尝试按文档解码…"
+                SharePayload.Pdfs(uris)
+            }
             type.startsWith("application/") -> {
-                shareInfoText.text = "不支持的格式：$type（请在 WPS 中另存为 PDF 后分享）"
-                toast("暂不支持 $type，请在 WPS 中另存为 PDF 后分享")
+                shareInfoText.text = "不支持的格式：$type（请先另存为 PDF）"
+                toast("暂不支持 $type，请先另存为 PDF")
                 null
             }
             else -> null
@@ -167,17 +213,11 @@ class MainActivity : Activity() {
     /** 兼容单文件、多文件以及 ACTION_VIEW 的 data URI。 */
     private fun urisFrom(intent: Intent): List<Uri> {
         val out = ArrayList<Uri>()
-        val extras = intent.extras
-        if (extras != null) {
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                extras.getParcelable(Intent.EXTRA_STREAM, Uri::class.java)?.let { out.add(it) }
-                extras.getParcelableArrayList(Intent.EXTRA_STREAM, Uri::class.java)?.let { out.addAll(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                extras.getParcelable<Uri>(Intent.EXTRA_STREAM)?.let { out.add(it) }
-                @Suppress("DEPRECATION")
-                extras.getParcelableArrayList<Uri>(Intent.EXTRA_STREAM)?.let { out.addAll(it) }
-            }
+        // 直接取原始对象再判断类型，避免低版本上 getParcelableArrayList
+        // 遇到单个 Uri 时抛 ClassCastException（Android 6.0 实测会触发）
+        when (val stream = intent.extras?.get(Intent.EXTRA_STREAM)) {
+            is Uri -> out.add(stream)
+            is Iterable<*> -> stream.forEach { if (it is Uri) out.add(it) }
         }
         if (out.isEmpty()) intent.data?.let { out.add(it) }
         return out
@@ -201,13 +241,33 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 微信/WPS 分享的多为 content:// URI，个别情况会给 file://。 */
-    private fun openUri(uri: Uri): InputStream =
+    /**
+     * 微信/WPS 分享的多为 content:// URI（带临时读权限），个别老应用给 file://。
+     * content:// 必须用 ContentResolver 打开才能拿到系统授予的临时权限；
+     * file:// 指向应用私有目录时直接读会被拒绝，给出明确提示。
+     */
+    private fun openUri(uri: Uri): InputStream {
         if (uri.scheme == "file") {
-            FileInputStream(uri.path ?: error("文件路径为空"))
-        } else {
-            contentResolver.openInputStream(uri) ?: error("无法读取：$uri")
+            val path = uri.path
+            if (path != null) {
+                try {
+                    return FileInputStream(path)
+                } catch (e: java.io.FileNotFoundException) {
+                    val reason = e.message.orEmpty()
+                    if (reason.contains("EACCES") || reason.contains("Permission")) {
+                        error("无法读取该文件（无访问权限）：$path。 file:// 指向了应用私有目录，请改用「保存到本地」后再从本 App 打印")
+                    }
+                    error("找不到文件：$path")
+                }
+            }
         }
+        return try {
+            contentResolver.openInputStream(uri)
+                ?: error("无法打开分享的文件（ContentResolver 返回空）：$uri")
+        } catch (e: SecurityException) {
+            error("无权限读取分享的文件：${e.message}。请重新分享，或在分享时选择「保存到文件」")
+        }
+    }
 
     private fun label(text: String) = TextView(this).apply {
         this.text = text
@@ -225,6 +285,15 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_VPN) {
+            if (resultCode == RESULT_OK) {
+                launchVpn(vpnTargetEdit.text.toString().trim())
+            } else {
+                netStatusText.text = "VPN 授权被拒绝，无法启动分流"
+                toast("未授予 VPN 权限")
+            }
+            return
+        }
         if (resultCode != RESULT_OK || data?.data == null) return
         val uri = data.data!!
         when (requestCode) {
@@ -253,7 +322,9 @@ class MainActivity : Activity() {
             return
         }
         busy = true
-        status("正在渲染页面…")
+        // 找到 Wi-Fi 网络并锁定打印流量到它，避免默认网络切到流量后打印失效。
+        val wifiNetwork = findWifiNetwork()
+        status("正在渲染页面…" + if (wifiNetwork != null) "（已锁定WiFi）" else "（未找到WiFi，走默认网络）")
         Thread {
             try {
                 val pages = producer()
@@ -261,7 +332,7 @@ class MainActivity : Activity() {
                 status("正在编码 ${pages.size} 页…")
                 val payload = BrotherGdiEncoder.encodeJob(pages)
                 status("正在发送到 $host:$port …")
-                RawSocketPrint(host, port).send(payload) { progress ->
+                RawSocketPrint(host, port, wifiNetwork).send(payload) { progress ->
                     status("发送中 $progress%")
                 }
                 status("完成：已发送 ${payload.size / 1024} KB")
@@ -273,6 +344,65 @@ class MainActivity : Activity() {
                 busy = false
             }
         }.start()
+    }
+
+    /**
+     * 返回当前可用的 Wi-Fi Network，用于把打印 socket 绑定到 wlan0。
+     * 需要 ACCESS_NETWORK_STATE 权限（清单已声明）；失败时返回 null 并回退到默认网络。
+     */
+    private fun findWifiNetwork(): Network? {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                for (n in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(n) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n
+                }
+            }
+        } catch (t: Throwable) {
+            // 权限或系统差异导致失败就回退，不影响基本打印。
+        }
+        return null
+    }
+
+    private fun refreshNetStatus() {
+        val s = NetworkAssistant.status(this)
+        val vpn = if (NetSplitVpnService.running) "运行中（政务网段走流量）" else "未启动"
+        netStatusText.text = "WiFi：${s.wifiSsid} ${s.wifiIp}\n默认网络：${s.defaultNetwork}\nVPN 分流：$vpn"
+    }
+
+    /** 请求 VPN 授权并启动分流服务。 */
+    private fun startVpn() {
+        val target = vpnTargetEdit.text.toString().trim()
+        if (target.isEmpty()) { toast("请填写政务服务器网段"); return }
+        val prepare = VpnService.prepare(this)
+        if (prepare != null) {
+            startActivityForResult(prepare, REQUEST_VPN)
+        } else {
+            launchVpn(target)
+        }
+    }
+
+    private fun launchVpn(target: String) {
+        val intent = Intent(this, NetSplitVpnService::class.java).apply {
+            action = NetSplitVpnService.ACTION_START
+            putExtra(NetSplitVpnService.EXTRA_TARGET, target)
+            putExtra(NetSplitVpnService.EXTRA_PREFIX, 24)
+            putExtra(NetSplitVpnService.EXTRA_GOV_PKG, "gov.microcental.cmp")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+        else startService(intent)
+        netStatusText.text = "VPN 分流启动中…"
+        mainHandler.postDelayed({ refreshNetStatus() }, 2500)
+    }
+
+    private fun stopVpn() {
+        val intent = Intent(this, NetSplitVpnService::class.java).apply {
+            action = NetSplitVpnService.ACTION_STOP
+        }
+        startService(intent)
+        netStatusText.text = "VPN 分流已停止"
+        mainHandler.postDelayed({ refreshNetStatus() }, 1500)
     }
 
     private fun status(message: String) {
@@ -299,5 +429,6 @@ class MainActivity : Activity() {
     companion object {
         private const val REQUEST_IMAGE = 1001
         private const val REQUEST_PDF = 1002
+        private const val REQUEST_VPN = 1003
     }
 }
