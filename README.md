@@ -23,9 +23,13 @@
 
 ## 编译好的 APK
 
-本项目已在本机完成编译与签名，可直接安装：
+本项目提供两个已签名的 APK，按手机系统版本选择其一安装：
 
-- **APK**：`FreeHarmonyPrint-release.apk`（项目根目录，约 1.6 MB）
+- **`FreeHarmonyPrint-release.apk`**：最低 Android 7.0（API 24），常规版
+- **`FreeHarmonyPrint-api23.apk`**：最低 Android 6.0 / 6.0.1（API 23），兼容老机型
+
+两者功能完全相同，只是最低系统版本不同。包名和签名一致，同一台手机装其中一个即可，后装的会覆盖先装的。均约 1.6 MB。
+
 - **签名**：v2 + v3，已通过 `apksigner verify`
 - **签名 keystore**：`C:\Users\10616\.workbuddy\toolchain\freeharmonyprint.keystore`
   - 别名 `print`，keystore 密码与 key 密码均为 `123456`

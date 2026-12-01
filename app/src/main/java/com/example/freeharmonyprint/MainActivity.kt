@@ -130,7 +130,12 @@ class MainActivity : Activity() {
             type == "text/plain" || type == "text/html" -> {
                 val raw = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
                 val text = if (type == "text/html") {
-                    Html.fromHtml(raw, Html.FROM_HTML_MODE_COMPACT).toString()
+                    if (android.os.Build.VERSION.SDK_INT >= 24) {
+                        Html.fromHtml(raw, Html.FROM_HTML_MODE_COMPACT).toString()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Html.fromHtml(raw).toString()
+                    }
                 } else {
                     raw
                 }
