@@ -1,0 +1,24 @@
+# Gradle / build outputs
+.gradle/
+build/
+app/build/
+*.idsig
+
+# Local machine config
+local.properties
+build.log
+
+# IDE
+.idea/
+*.iml
+
+# Signing material (never commit)
+*.keystore
+*.jks
+
+# Compiled APK (can be rebuilt from source)
+*.apk
+
+# OS files
+.DS_Store
+Thumbs.db
