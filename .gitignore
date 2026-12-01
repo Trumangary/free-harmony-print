@@ -16,9 +16,6 @@ build.log
 *.keystore
 *.jks
 
-# Compiled APK (can be rebuilt from source)
-*.apk
-
 # OS files
 .DS_Store
 Thumbs.db
